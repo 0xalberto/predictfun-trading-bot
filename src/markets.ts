@@ -1,6 +1,7 @@
 const API_URL = process.env.PREDICT_API_URL ?? "https://api.predict.fun";
 const API_KEY = process.env.PREDICT_API_KEY ?? "";
 const WINDOW_SEC = 5 * 60;
+const MAX_429_RETRIES = 3;
 
 export type Btc5mMarket = {
   id: number;
@@ -33,12 +34,32 @@ function slugFor(startTs: number): string {
   return `btc-updown-5m-${startTs}`;
 }
 
-async function fetchCategory(slug: string): Promise<Btc5mMarket | null> {
-  const response = await fetch(`${API_URL}/v1/categories/${slug}`, {
-    headers: { "x-api-key": API_KEY },
-  });
+function getRetryDelayMs(response: Response, attempt: number): number {
+  const resetRaw =
+    response.headers.get("RateLimit-Reset") ??
+    response.headers.get("X-RateLimit-Reset") ??
+    response.headers.get("Retry-After");
+  if (resetRaw) {
+    const num = Number(resetRaw);
+    if (Number.isFinite(num)) {
+      const waitMs = num > 1e9 ? num * 1000 - Date.now() : num * 1000;
+      if (waitMs > 0) return Math.min(waitMs, 15_000);
+    }
+  }
+  return Math.min(1000 * 2 ** attempt, 15_000);
+}
 
-  if (response.status === 404) return null;
+async function fetchCategory(slug: string): Promise<Btc5mMarket | null> {
+  let response: Response | null = null;
+  for (let attempt = 0; attempt <= MAX_429_RETRIES; attempt++) {
+    response = await fetch(`${API_URL}/v1/categories/${slug}`, {
+      headers: { "x-api-key": API_KEY },
+    });
+    if (response.status !== 429 || attempt === MAX_429_RETRIES) break;
+    await new Promise((resolve) => setTimeout(resolve, getRetryDelayMs(response!, attempt)));
+  }
+
+  if (!response || response.status === 404) return null;
   if (!response.ok) {
     throw new Error(`GET /v1/categories/${slug} failed: ${response.status}`);
   }
